@@ -17,5 +17,8 @@ pyzbar>=0.1.9
 # on which root certificates Windows has already downloaded
 certifi>=2024.2.2
 
+# System tray icon that shows how many invoices are waiting
+pystray>=0.19
+
 # Outlook integration (Windows only - ignored elsewhere)
 pywin32>=306 ; sys_platform == "win32"

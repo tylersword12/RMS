@@ -3,7 +3,7 @@
 Windows desktop app for tracking machine repairs, service orders and customer
 sign-off, built for field and shop technicians.
 
-**Current version: 1.3.7**
+**Current version: 1.3.8**
 
 ## What it does
 
@@ -16,6 +16,9 @@ sign-off, built for field and shop technicians.
 - Take photos with the tablet camera, or add photo files, inside a service order;
   photos are stored in the shared Service_Orders\Photos folder and can be
   included in the PDFs
+- Invoices to send: a tray icon by the clock shows how many finished jobs
+  still need invoicing, pops up a notice when a new one is ready, and opens a
+  list where accounting can mark them invoiced (also a button in the header)
 - **Customer copy PDF** of completed work, with the signature rendered on it
 - Opens an **Outlook draft** with that PDF attached, addressed to the customer
 - Brother label printing and barcode / webcam scanning

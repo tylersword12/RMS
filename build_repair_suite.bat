@@ -91,6 +91,10 @@ echo   Installing certifi (trusted certificates for update checks)...
 pip install certifi
 if errorlevel 1 ( echo FAILED & pause & exit /b 1 )
 
+echo   Installing pystray (invoice tray icon)...
+pip install pystray
+if errorlevel 1 ( echo FAILED & pause & exit /b 1 )
+
 echo   Installing pywin32 (Outlook email integration)...
 pip install pywin32
 if errorlevel 1 ( echo Continuing without pywin32 - Outlook will use command-line fallback )
@@ -108,6 +112,7 @@ python -c "import xlrd; print('  OK: xlrd')"
 python -c "import cv2; print('  OK: opencv-python')"
 python -c "from pyzbar import pyzbar; print('  OK: pyzbar')"
 python -c "import certifi; print('  OK: certifi')"
+python -c "import pystray; print('  OK: pystray')"
 python -c "import win32com.client; print('  OK: pywin32')" 2>nul || echo   WARN: pywin32 missing - Outlook attach falls back to command line
 
 :: Locate package paths
@@ -200,6 +205,8 @@ pyinstaller --onefile --noconsole --name "RepairManagementSuite" ^
     --hidden-import=pywintypes ^
     --hidden-import=win32api ^
     --hidden-import=certifi ^
+    --hidden-import=pystray ^
+    --hidden-import=pystray._win32 ^
     --collect-data=certifi ^
     --hidden-import=libusb_package ^
     --hidden-import=usb1 ^

@@ -56,6 +56,7 @@ jobs:
           python -c "import xlrd; print('xlrd ok')"
           python -c "import win32com.client; print('pywin32 ok')"
           python -c "import certifi; print('certifi ok', certifi.where())"
+          python -c "import pystray._win32; print('pystray ok')"
 
       - name: Build the EXE
         shell: cmd
@@ -110,6 +111,8 @@ jobs:
             --hidden-import=pywintypes ^
             --hidden-import=win32api ^
             --hidden-import=certifi ^
+            --hidden-import=pystray ^
+            --hidden-import=pystray._win32 ^
             --collect-data=certifi ^
             --collect-all=brother_ql ^
             --collect-all=barcode ^

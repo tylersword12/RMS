@@ -16,6 +16,7 @@ import os
 import sys
 import re
 import threading
+import queue
 import socket
 import ssl
 import subprocess
@@ -41,7 +42,7 @@ from pathlib import Path
 #
 #  The tag and APP_VERSION must match (tag v1.3.0 -> "1.3.0").
 # ============================================================
-APP_VERSION = "1.3.7"
+APP_VERSION = "1.3.8"
 GITHUB_OWNER = "tylersword12"
 GITHUB_REPO = "RMS"
 GITHUB_API_LATEST = (f"https://api.github.com/repos/{GITHUB_OWNER}/"
@@ -233,6 +234,14 @@ except Exception as e:
     BARCODE_IMPORT_ERRORS.append(f"python-barcode: {e}")
 
 from io import BytesIO
+
+# System tray icon for "invoices to send" (optional - the app works without it)
+try:
+    import pystray
+    TRAY_AVAILABLE = True
+except Exception:
+    pystray = None
+    TRAY_AVAILABLE = False
 # PDF support for service orders
 REPORTLAB_AVAILABLE = False
 REPORTLAB_ERROR = ""
@@ -840,6 +849,151 @@ class NameAutocomplete:
 INVOICED_FILTER_CHOICES = ['', 'Invoiced', 'Not Invoiced']
 
 
+def _parse_any_date(text):
+    """'2026-11-30' or '11/30/2026' -> date, else None."""
+    text = str(text or '').strip()
+    for fmt in ('%Y-%m-%d', '%m/%d/%Y', '%m/%d/%y'):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def invoices_to_send(active, shipped, since=''):
+    """Finished jobs that haven't been marked invoiced.
+
+    Active jobs count once Repair Done is ticked. Shipped jobs count if they
+    shipped on or after `since` (so years of old, never-marked jobs don't
+    flood the list the day this is turned on).
+    Returns [(record, 'Repair done' | 'Shipped <date>')], oldest first.
+    """
+    since_d = _parse_any_date(since)
+    out = []
+    for m in active or []:
+        if m.get('repair_complete') and not m.get('invoiced'):
+            out.append((m, 'Repair done'))
+    for m in shipped or []:
+        if m.get('invoiced'):
+            continue
+        shipped_on = _parse_any_date(m.get('ship_date'))
+        if since_d and (shipped_on is None or shipped_on < since_d):
+            continue
+        label = f"Shipped {shipped_on.strftime('%m/%d/%Y')}" if shipped_on else "Shipped"
+        out.append((m, label))
+    out.sort(key=lambda x: (str(x[0].get('ship_date') or x[0].get('arrival_date') or ''),
+                            str(x[0].get('estimate_number', ''))))
+    return out
+
+
+def make_tray_image(count, size=64):
+    """Tray icon: blue tile with a $ sign, plus a red badge with the count."""
+    from PIL import Image as PILImage, ImageDraw, ImageFont
+
+    def font(px, bold=True):
+        for name in (('arialbd.ttf', 'Arial Bold.ttf', 'DejaVuSans-Bold.ttf') if bold
+                     else ('arial.ttf', 'DejaVuSans.ttf')):
+            try:
+                return ImageFont.truetype(name, px)
+            except Exception:
+                pass
+        try:
+            return ImageFont.load_default(size=px)
+        except Exception:
+            return ImageFont.load_default()
+
+    img = PILImage.new('RGBA', (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((2, 2, size - 3, size - 3), radius=size // 6, fill=(41, 128, 185, 255))
+    d.text((size * 0.42, size * 0.55), "$", font=font(int(size * 0.62)),
+           fill='white', anchor='mm')
+    if count > 0:
+        text = str(count) if count < 100 else '99+'
+        r = int(size * (0.30 if len(text) == 1 else 0.34))
+        cx, cy = size - r - 1, r + 1
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(231, 76, 60, 255),
+                  outline='white', width=max(1, size // 32))
+        d.text((cx, cy), text, font=font(int(r * (1.25 if len(text) == 1 else 0.95))),
+               fill='white', anchor='mm')
+    return img
+
+
+class InvoiceTray:
+    """System tray icon showing how many invoices are waiting.
+
+    pystray runs its own thread; clicks are passed back through a queue
+    that the Tk loop drains, because Tk must only be touched from its own
+    thread.
+    """
+
+    def __init__(self, app):
+        self.app = app
+        self.icon = None
+        self.events = queue.Queue()
+        self._polling = False
+
+    def start(self):
+        if not TRAY_AVAILABLE or self.icon is not None:
+            return self.icon is not None
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem('Show invoices to send',
+                                 lambda icon, item: self.events.put('show'), default=True),
+                pystray.MenuItem('Open Repair Management Suite',
+                                 lambda icon, item: self.events.put('open')),
+            )
+            self.icon = pystray.Icon('RepairManagementSuite', make_tray_image(0),
+                                     'Repair Management Suite', menu)
+            self.icon.run_detached()
+        except Exception as e:
+            print(f"Tray icon unavailable: {e}")
+            self.icon = None
+            return False
+        if not self._polling:
+            self._polling = True
+            self._poll()
+        return True
+
+    def _poll(self):
+        try:
+            while True:
+                event = self.events.get_nowait()
+                if event == 'show':
+                    self.app.show_invoices_to_send()
+                elif event == 'open':
+                    self.app.bring_to_front()
+        except queue.Empty:
+            pass
+        except Exception as e:
+            print(f"Tray action failed: {e}")
+        try:
+            if self.app.root.winfo_exists():
+                self.app.root.after(250, self._poll)
+        except Exception:
+            self._polling = False
+
+    def update(self, count, notify_text=None):
+        if not self.icon:
+            return
+        try:
+            self.icon.icon = make_tray_image(count)
+            self.icon.title = (f"Repair Management Suite - {count} invoice"
+                               f"{'s' if count != 1 else ''} to send" if count
+                               else "Repair Management Suite - no invoices to send")
+            if notify_text and getattr(self.icon, 'HAS_NOTIFICATION', True):
+                self.icon.notify(notify_text, "Invoices to send")
+        except Exception as e:
+            print(f"Tray update failed: {e}")
+
+    def stop(self):
+        if self.icon:
+            try:
+                self.icon.stop()
+            except Exception:
+                pass
+        self.icon = None
+
+
 def invoiced_display(machine, long=False):
     """'Yes 11/10/2026' / 'No' for the tables; 'Invoiced 11/10/2026' /
     'Not Invoiced' for the customer view."""
@@ -913,6 +1067,12 @@ class MachineRepairApp:
         self._service_order_windows = []
         self.labor_rates = [dict(r) for r in DEFAULT_LABOR_RATES]
         self.labor_rates_updated = ""   # '' = never set up on this computer
+        # Invoices-to-send alerts (per computer)
+        self.invoice_alerts = True          # tray icon + pop-up notifications
+        self.invoice_tracking_since = ''    # shipped jobs before this date are ignored
+        self.invoice_tray = None
+        self._invoice_pending_keys = None   # None until the first count
+        self.invoice_button = None
         
         # Initialize GUI components to None
         self.status_label = None
@@ -1020,6 +1180,12 @@ class MachineRepairApp:
         except Exception as e:
             print(f"Startup service order sync failed: {e}")
         
+        # Invoices to send: tray icon + header count
+        try:
+            self.start_invoice_alerts()
+        except Exception as e:
+            print(f"Invoice alerts unavailable: {e}")
+        
         # Auto-save timer
         self.auto_save_interval = 30000  # 30 seconds
         self.schedule_auto_save()
@@ -1121,6 +1287,8 @@ class MachineRepairApp:
                     self.company_name = settings.get('company_name', '')
                     self.price_list_folder = settings.get('price_list_folder', '')
                     self.column_mappings = settings.get('column_mappings', {})
+                    self.invoice_alerts = bool(settings.get('invoice_alerts', True))
+                    self.invoice_tracking_since = str(settings.get('invoice_tracking_since', '') or '')
                     try:
                         self.photo_camera_index = int(settings.get('photo_camera_index', 0) or 0)
                     except (TypeError, ValueError):
@@ -1141,6 +1309,8 @@ class MachineRepairApp:
             'price_list_folder': self.price_list_folder,
             'column_mappings': self.column_mappings,
             'photo_camera_index': getattr(self, 'photo_camera_index', 0),
+            'invoice_alerts': getattr(self, 'invoice_alerts', True),
+            'invoice_tracking_since': getattr(self, 'invoice_tracking_since', ''),
             # Local copy of the shared labor rates, used when the share is offline
             'labor_rates': self.labor_rates,
             'labor_rates_updated': self.labor_rates_updated,
@@ -1929,6 +2099,8 @@ class MachineRepairApp:
         # Hold off while the duplicate-number window is waiting on the user
         if not self._conflict_prompt_open:
             self.save_data()
+            # Other computers may have finished or invoiced jobs
+            self.update_invoice_alerts()
         self.root.after(self.auto_save_interval, self.schedule_auto_save)
     
     def create_widgets(self):
@@ -1944,6 +2116,14 @@ class MachineRepairApp:
         
         tk.Label(header_frame, text=f"Version {APP_VERSION}", font=('Arial', 9),
                 fg='#95a5a6', bg='#34495e').pack()
+        
+        # Invoices waiting to be sent (count updates automatically)
+        self.invoice_button = tk.Button(header_frame, text="💲 Invoices to send: 0",
+                                        command=self.show_invoices_to_send,
+                                        font=('Arial', 11, 'bold'), bg='#7f8c8d', fg='white',
+                                        activebackground='#e67e22', padx=12, pady=4,
+                                        cursor='hand2')
+        self.invoice_button.place(relx=1.0, x=-12, rely=0.5, anchor='e')
         
         # Status bar
         status_frame = tk.Frame(self.root, bg='#2c3e50')
@@ -3094,11 +3274,273 @@ class MachineRepairApp:
         except Exception as e:
             messagebox.showerror("Error", f"Could not change invoiced status: {e}")
 
+    # ------------------------------------------------------------------
+    #  Invoices to send
+    # ------------------------------------------------------------------
+
+    def start_invoice_alerts(self):
+        if not self.invoice_tracking_since:
+            # First run: only count jobs shipped from today on
+            self.invoice_tracking_since = datetime.now().strftime('%Y-%m-%d')
+            self.save_settings()
+        if self.invoice_alerts and self.invoice_tray is None:
+            self.invoice_tray = InvoiceTray(self)
+            if not self.invoice_tray.start():
+                self.invoice_tray = None
+        self._invoice_pending_keys = None      # so the startup count is announced
+        self.update_invoice_alerts()
+
+    def pending_invoices(self):
+        return invoices_to_send(self.active_machines, self.shipped_machines,
+                                self.invoice_tracking_since)
+
+    def update_invoice_alerts(self):
+        """Refresh the header count and tray badge; pop up a notification
+        when newly finished jobs need invoicing."""
+        try:
+            pending = self.pending_invoices()
+        except Exception as e:
+            print(f"Could not count invoices to send: {e}")
+            return
+        count = len(pending)
+        keys = {record_key(m) for m, _ in pending}
+        first = self._invoice_pending_keys is None
+        new = [] if first else [(m, why) for m, why in pending
+                                if record_key(m) not in self._invoice_pending_keys]
+        self._invoice_pending_keys = keys
+
+        if self.invoice_button:
+            try:
+                self.invoice_button.config(
+                    text=f"💲 Invoices to send: {count}",
+                    bg='#e67e22' if count else '#7f8c8d')
+            except Exception:
+                pass
+
+        note = None
+        if first and count:
+            note = f"{count} invoice{'s' if count != 1 else ''} waiting to be sent."
+        elif new:
+            names = ", ".join(f"{m.get('estimate_number', '')} {m.get('customer_name', '')}".strip()
+                              for m, _ in new[:3])
+            more = f" and {len(new) - 3} more" if len(new) > 3 else ""
+            note = (f"{len(new)} new job{'s' if len(new) != 1 else ''} ready to invoice: "
+                    f"{names}{more}. {count} waiting in total.")
+        if self.invoice_tray:
+            self.invoice_tray.update(count, note)
+        self._refresh_invoice_window()
+
+    def bring_to_front(self):
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+            self.root.attributes('-topmost', True)
+            self.root.after(300, lambda: self.root.attributes('-topmost', False))
+        except Exception:
+            pass
+
+    def show_invoices_to_send(self):
+        """List of finished jobs waiting for an invoice."""
+        existing = getattr(self, '_invoice_window', None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    self.bring_to_front()
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    self._refresh_invoice_window()
+                    return
+            except Exception:
+                pass
+        self.bring_to_front()
+        win = tk.Toplevel(self.root)
+        self._invoice_window = win
+        win.title("Invoices To Send")
+        win.configure(bg='#2c3e50')
+        win.geometry("980x520")
+        win.transient(self.root)
+
+        top = tk.Frame(win, bg='#2c3e50')
+        top.pack(fill='x', padx=15, pady=(12, 4))
+        self._invoice_heading = tk.Label(top, text="", font=('Arial', 15, 'bold'),
+                                         fg='white', bg='#2c3e50')
+        self._invoice_heading.pack(side='left')
+        tk.Button(top, text="⚙ Settings", command=self.invoice_alert_settings,
+                  bg='#7f8c8d', fg='white', font=('Arial', 9, 'bold')).pack(side='right')
+        self._invoice_hint = tk.Label(win, text="", font=('Arial', 9), fg='#bdc3c7',
+                                      bg='#2c3e50', justify='left')
+        self._invoice_hint.pack(anchor='w', padx=15)
+
+        frame = tk.Frame(win, bg='#2c3e50')
+        frame.pack(fill='both', expand=True, padx=15, pady=8)
+        cols = ('estimate', 'customer', 'location', 'status', 'machine', 'po')
+        tree = ttk.Treeview(frame, columns=cols, show='headings', selectmode='extended')
+        for col, text, width, anchor in (('estimate', 'Estimate #', 100, 'w'),
+                                         ('customer', 'Customer', 210, 'w'),
+                                         ('location', 'Field/Shop', 80, 'center'),
+                                         ('status', 'Finished', 140, 'w'),
+                                         ('machine', 'Machine', 250, 'w'),
+                                         ('po', 'P.O. Number', 110, 'w')):
+            tree.heading(col, text=text)
+            tree.column(col, width=width, anchor=anchor)
+        sb = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        self._invoice_tree = tree
+
+        def selected_records():
+            recs = []
+            for iid in tree.selection():
+                rec = self.find_live_record(iid, iid)
+                if rec:
+                    recs.append(rec)
+            return recs
+
+        def mark_invoiced():
+            recs = selected_records()
+            if not recs:
+                messagebox.showinfo("Invoices To Send", "Select one or more jobs first.",
+                                    parent=win)
+                return
+            today = datetime.now().strftime('%m/%d/%Y')
+            for rec in recs:
+                rec['invoiced'] = True
+                rec['invoiced_date'] = today
+            self.save_data()
+            self.refresh_tables()          # also refreshes the count and tray
+            self._refresh_invoice_window()
+            if self.status_label:
+                self.status_label.config(text=f"{len(recs)} job(s) marked invoiced", fg='#27ae60')
+
+        def open_order(event=None):
+            recs = selected_records()
+            if recs:
+                self.open_service_order(recs[0])
+
+        tree.bind('<Double-1>', open_order)
+
+        btns = tk.Frame(win, bg='#2c3e50')
+        btns.pack(fill='x', padx=15, pady=(0, 12))
+        tk.Button(btns, text="💲 Mark Selected Invoiced", command=mark_invoiced,
+                  bg='#27ae60', fg='white', font=('Arial', 11, 'bold'), padx=12,
+                  pady=4).pack(side='left')
+        tk.Button(btns, text="Open Service Order", command=open_order, bg='#2980b9',
+                  fg='white', font=('Arial', 10, 'bold'), padx=10, pady=4
+                  ).pack(side='left', padx=8)
+        tk.Button(btns, text="Close", command=win.destroy, bg='#7f8c8d', fg='white',
+                  font=('Arial', 10, 'bold'), padx=14, pady=4).pack(side='right')
+
+        self._refresh_invoice_window()
+
+    def _refresh_invoice_window(self):
+        win = getattr(self, '_invoice_window', None)
+        try:
+            if win is None or not win.winfo_exists():
+                return
+        except Exception:
+            return
+        tree = self._invoice_tree
+        # Keep what the user had selected and where they were scrolled -
+        # this runs every autosave
+        keep_sel = set(tree.selection())
+        keep_view = tree.yview()[0] if tree.get_children() else 0
+        tree.delete(*tree.get_children())
+        pending = self.pending_invoices()
+        for m, why in pending:
+            machine = " ".join(x for x in (m.get('make', ''), m.get('model', ''),
+                                          f"S/N {m['serial_number']}" if m.get('serial_number') else '')
+                               if x)
+            tree.insert('', 'end', iid=str(m.get('record_id') or m.get('estimate_number')),
+                        values=(m.get('estimate_number', ''), m.get('customer_name', ''),
+                                m.get('service_location', 'Shop'), why, machine,
+                                m.get('po_number', '')))
+        still_there = [iid for iid in keep_sel if tree.exists(iid)]
+        if still_there:
+            tree.selection_set(still_there)
+        if keep_view:
+            tree.yview_moveto(keep_view)
+        n = len(pending)
+        self._invoice_heading.config(
+            text=f"{n} invoice{'s' if n != 1 else ''} to send" if n else "No invoices to send")
+        since = _parse_any_date(self.invoice_tracking_since)
+        self._invoice_hint.config(text=(
+            "Finished jobs not yet marked invoiced: active jobs with Repair Done ticked, and jobs "
+            f"shipped on or after {since.strftime('%m/%d/%Y') if since else 'any date'}.\n"
+            "Select jobs (Ctrl or Shift for several) and click Mark Selected Invoiced. "
+            "Double-click to open the service order."))
+
+    def invoice_alert_settings(self):
+        parent = getattr(self, '_invoice_window', None) or self.root
+        dlg = tk.Toplevel(parent)
+        dlg.title("Invoice Alert Settings")
+        dlg.configure(bg='#2c3e50')
+        dlg.transient(parent)
+        dlg.resizable(False, False)
+
+        tk.Label(dlg, text="Invoice Alerts", font=('Arial', 14, 'bold'), fg='white',
+                 bg='#2c3e50').pack(anchor='w', padx=20, pady=(15, 8))
+        alerts = tk.BooleanVar(master=dlg, value=self.invoice_alerts)
+        tk.Checkbutton(dlg, text="Show the tray icon and pop-up notifications on this computer",
+                       variable=alerts, fg='white', bg='#2c3e50', selectcolor='#1a252f',
+                       activebackground='#2c3e50', activeforeground='white',
+                       font=('Arial', 10)).pack(anchor='w', padx=20)
+        if not TRAY_AVAILABLE:
+            tk.Label(dlg, text="(The tray icon isn't available in this copy of the program.)",
+                     fg='#e67e22', bg='#2c3e50', font=('Arial', 9)).pack(anchor='w', padx=40)
+
+        row = tk.Frame(dlg, bg='#2c3e50')
+        row.pack(anchor='w', padx=20, pady=(12, 0))
+        tk.Label(row, text="Count shipped jobs from (MM/DD/YYYY):", fg='white', bg='#2c3e50',
+                 font=('Arial', 10)).pack(side='left')
+        since = _parse_any_date(self.invoice_tracking_since)
+        since_var = tk.StringVar(master=dlg, value=since.strftime('%m/%d/%Y') if since else '')
+        tk.Entry(row, textvariable=since_var, width=12, font=('Arial', 10)).pack(side='left', padx=8)
+        tk.Label(dlg, justify='left', fg='#bdc3c7', bg='#2c3e50', font=('Arial', 9),
+                 text=("Jobs shipped before this date are left out, so old jobs that were never\n"
+                       "marked invoiced don't fill the list. Leave it blank to count every shipped job.")
+                 ).pack(anchor='w', padx=20, pady=(4, 0))
+
+        def save():
+            text = since_var.get().strip()
+            d = _parse_any_date(text) if text else None
+            if text and not d:
+                messagebox.showerror("Invoice Alerts", "Enter the date as MM/DD/YYYY.", parent=dlg)
+                return
+            self.invoice_tracking_since = d.strftime('%Y-%m-%d') if d else ''
+            self.invoice_alerts = alerts.get()
+            self.save_settings()
+            if self.invoice_alerts and self.invoice_tray is None:
+                self.invoice_tray = InvoiceTray(self)
+                if not self.invoice_tray.start():
+                    self.invoice_tray = None
+            elif not self.invoice_alerts and self.invoice_tray:
+                self.invoice_tray.stop()
+                self.invoice_tray = None
+            self._invoice_pending_keys = None if self.invoice_tray else self._invoice_pending_keys
+            self.update_invoice_alerts()
+            self._refresh_invoice_window()
+            dlg.destroy()
+
+        b = tk.Frame(dlg, bg='#2c3e50')
+        b.pack(fill='x', padx=20, pady=15)
+        tk.Button(b, text="Save", command=save, bg='#27ae60', fg='white',
+                  font=('Arial', 10, 'bold'), width=10).pack(side='right')
+        tk.Button(b, text="Cancel", command=dlg.destroy, bg='#7f8c8d', fg='white',
+                  font=('Arial', 10), width=10).pack(side='right', padx=8)
+        try:
+            dlg.grab_set()
+        except tk.TclError:
+            pass
+
     def refresh_tables(self):
         """Refresh all tables"""
         self.refresh_active_table()
         self.refresh_shipped_table()
         self.update_customer_filters()
+        self.update_invoice_alerts()
     
     def update_customer_filters(self):
         """Update customer filter dropdowns"""
@@ -6182,6 +6624,9 @@ rm -f "$0"
             self.save_settings()
         except:
             pass
+        
+        if self.invoice_tray:
+            self.invoice_tray.stop()
         
         # If a newer build was downloaded, offer to install it now
         try:
