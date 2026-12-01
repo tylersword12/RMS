@@ -19,6 +19,8 @@ sign-off, built for field and shop technicians.
 - Invoices to send: a tray icon by the clock shows how many finished jobs
   still need invoicing, pops up a notice when a new one is ready, and opens a
   list where accounting can mark them invoiced (also a button in the header)
+- Optional start with Windows (opens minimized), set per computer in the
+  invoice list's Settings - handy for the accounting computer
 - **Customer copy PDF** of completed work, with the signature rendered on it
 - Opens an **Outlook draft** with that PDF attached, addressed to the customer
 - Brother label printing and barcode / webcam scanning

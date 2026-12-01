@@ -235,6 +235,12 @@ except Exception as e:
 
 from io import BytesIO
 
+# Windows registry, for the "start with Windows" option
+try:
+    import winreg
+except ImportError:
+    winreg = None
+
 # System tray icon for "invoices to send" (optional - the app works without it)
 try:
     import pystray
@@ -886,6 +892,67 @@ def invoices_to_send(active, shipped, since=''):
     return out
 
 
+# ---------------- Start with Windows ----------------
+# A value in the current user's Run key - the same list Task Manager shows
+# under Startup apps. No admin rights needed; it only affects this user on
+# this computer.
+AUTOSTART_NAME = "RepairManagementSuite"
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+START_MINIMIZED_ARG = "--minimized"
+
+
+def autostart_supported():
+    return winreg is not None
+
+
+def autostart_command():
+    """What Windows should run at sign-in: this EXE, started minimized."""
+    if getattr(sys, 'frozen', False):
+        return f'"{os.path.abspath(sys.executable)}" {START_MINIMIZED_ARG}'
+    # Running from source: use pythonw.exe so no console window appears
+    py = os.path.abspath(sys.executable)
+    pyw = os.path.join(os.path.dirname(py), 'pythonw.exe')
+    if os.path.exists(pyw):
+        py = pyw
+    return f'"{py}" "{os.path.abspath(sys.argv[0])}" {START_MINIMIZED_ARG}'
+
+
+def get_autostart():
+    """The command registered to run at sign-in, or None if not set."""
+    if not autostart_supported():
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+            value, _kind = winreg.QueryValueEx(key, AUTOSTART_NAME)
+            return str(value) if value else None
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        print(f"Could not read the startup setting: {e}")
+        return None
+
+
+def set_autostart(enabled):
+    """Turn starting at Windows sign-in on or off. Returns True on success."""
+    if not autostart_supported():
+        return False
+    try:
+        if enabled:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+                winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, autostart_command())
+        else:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0,
+                                    winreg.KEY_SET_VALUE) as key:
+                    winreg.DeleteValue(key, AUTOSTART_NAME)
+            except FileNotFoundError:
+                pass
+        return True
+    except OSError as e:
+        print(f"Could not change the startup setting: {e}")
+        return False
+
+
 def make_tray_image(count, size=64):
     """Tray icon: blue tile with a $ sign, plus a red badge with the count."""
     from PIL import Image as PILImage, ImageDraw, ImageFont
@@ -1179,6 +1246,15 @@ class MachineRepairApp:
                     fg='#27ae60')
         except Exception as e:
             print(f"Startup service order sync failed: {e}")
+        
+        # If this computer starts the program at sign-in but the EXE has moved,
+        # point the startup entry at where it is now
+        try:
+            current = get_autostart()
+            if current and current != autostart_command():
+                set_autostart(True)
+        except Exception as e:
+            print(f"Could not check the startup setting: {e}")
         
         # Invoices to send: tray icon + header count
         try:
@@ -3475,12 +3551,12 @@ class MachineRepairApp:
     def invoice_alert_settings(self):
         parent = getattr(self, '_invoice_window', None) or self.root
         dlg = tk.Toplevel(parent)
-        dlg.title("Invoice Alert Settings")
+        dlg.title("Invoice Alerts & Startup")
         dlg.configure(bg='#2c3e50')
         dlg.transient(parent)
         dlg.resizable(False, False)
 
-        tk.Label(dlg, text="Invoice Alerts", font=('Arial', 14, 'bold'), fg='white',
+        tk.Label(dlg, text="Invoice Alerts & Startup", font=('Arial', 14, 'bold'), fg='white',
                  bg='#2c3e50').pack(anchor='w', padx=20, pady=(15, 8))
         alerts = tk.BooleanVar(master=dlg, value=self.invoice_alerts)
         tk.Checkbutton(dlg, text="Show the tray icon and pop-up notifications on this computer",
@@ -3491,6 +3567,18 @@ class MachineRepairApp:
             tk.Label(dlg, text="(The tray icon isn't available in this copy of the program.)",
                      fg='#e67e22', bg='#2c3e50', font=('Arial', 9)).pack(anchor='w', padx=40)
 
+        start_with_windows = tk.BooleanVar(master=dlg, value=bool(get_autostart()))
+        tk.Checkbutton(dlg, text="Start Repair Management Suite when I sign in to Windows "
+                                 "(opens minimized)",
+                       variable=start_with_windows, fg='white', bg='#2c3e50',
+                       selectcolor='#1a252f', activebackground='#2c3e50',
+                       activeforeground='white', font=('Arial', 10),
+                       state='normal' if autostart_supported() else 'disabled'
+                       ).pack(anchor='w', padx=20, pady=(6, 0))
+        tk.Label(dlg, text="Only affects this computer. Good for the accounting computer, so "
+                           "invoice alerts are always on.",
+                 fg='#bdc3c7', bg='#2c3e50', font=('Arial', 9)).pack(anchor='w', padx=40)
+        
         row = tk.Frame(dlg, bg='#2c3e50')
         row.pack(anchor='w', padx=20, pady=(12, 0))
         tk.Label(row, text="Count shipped jobs from (MM/DD/YYYY):", fg='white', bg='#2c3e50',
@@ -3509,6 +3597,14 @@ class MachineRepairApp:
             if text and not d:
                 messagebox.showerror("Invoice Alerts", "Enter the date as MM/DD/YYYY.", parent=dlg)
                 return
+            if autostart_supported() and bool(get_autostart()) != start_with_windows.get():
+                if not set_autostart(start_with_windows.get()):
+                    messagebox.showerror(
+                        "Start with Windows",
+                        "Windows didn't allow the startup setting to be changed on this "
+                        "computer. You can add the program yourself in Windows Settings > "
+                        "Apps > Startup.", parent=dlg)
+                    return
             self.invoice_tracking_since = d.strftime('%Y-%m-%d') if d else ''
             self.invoice_alerts = alerts.get()
             self.save_settings()
@@ -10553,6 +10649,10 @@ def main():
     try:
         root = tk.Tk()
         app = MachineRepairApp(root)
+        if START_MINIMIZED_ARG in sys.argv[1:]:
+            # Started at Windows sign-in: stay out of the way on the taskbar;
+            # the tray icon and notifications still work
+            root.iconify()
         root.mainloop()
     except Exception as e:
         print(f"Error starting application: {e}")
