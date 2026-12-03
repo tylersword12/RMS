@@ -3,7 +3,7 @@
 Windows desktop app for tracking machine repairs, service orders and customer
 sign-off, built for field and shop technicians.
 
-**Current version: 1.3.9**
+**Current version: 1.3.10**
 
 ## What it does
 
@@ -23,6 +23,11 @@ sign-off, built for field and shop technicians.
   Settings - handy for the accounting computer
 - Touch keyboard on tablets: tapping a text box with a finger or pen opens
   the Windows touch keyboard (can be turned off in Settings)
+- Works offline in the field without freezing: the shared folder is checked
+  in the background, and service orders open from this computer's copy
+- Fits small screens (e.g. 1280x800): text scales to the screen (Display size
+  in Settings), button rows wrap, and windows never open larger than the screen
+- Updates install with a small progress window instead of a terminal window
 - **Customer copy PDF** of completed work, with the signature rendered on it
 - Opens an **Outlook draft** with that PDF attached, addressed to the customer
 - Brother label printing and barcode / webcam scanning

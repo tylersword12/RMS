@@ -17,6 +17,7 @@ import sys
 import re
 import threading
 import queue
+import time
 import socket
 import ssl
 import subprocess
@@ -42,7 +43,7 @@ from pathlib import Path
 #
 #  The tag and APP_VERSION must match (tag v1.3.0 -> "1.3.0").
 # ============================================================
-APP_VERSION = "1.3.9"
+APP_VERSION = "1.3.10"
 GITHUB_OWNER = "tylersword12"
 GITHUB_REPO = "RMS"
 GITHUB_API_LATEST = (f"https://api.github.com/repos/{GITHUB_OWNER}/"
@@ -104,6 +105,121 @@ def clean_child_environment():
                 env.pop(k, None)          # e.g. TCL_LIBRARY / TK_LIBRARY
     env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
     return env
+
+
+# ---------------- Never let a missing server freeze the window -------------
+# When the shared folder is on a server that can't be reached (in the field),
+# Windows can take 20-60 seconds to give up on *each* file operation. Done on
+# the window's own thread, that shows as "Not Responding". Reachability is
+# therefore checked in a worker thread, and callers wait only a moment.
+_PROBES = {}
+_PROBES_LOCK = threading.Lock()
+
+
+def probe_path(path, timeout=2.0):
+    """True if the folder can be reached, waiting at most `timeout` seconds.
+
+    A check still stuck from an earlier call counts as unreachable rather
+    than starting another one."""
+    if not path:
+        return False
+    with _PROBES_LOCK:
+        box = _PROBES.get(path)
+        if box is None or not box['thread'].is_alive():
+            box = {'result': None}
+
+            def run(b=box):
+                try:
+                    b['result'] = bool(os.path.isdir(path) and os.access(path, os.W_OK))
+                except Exception:
+                    b['result'] = False
+            box['thread'] = threading.Thread(target=run, daemon=True, name='path-probe')
+            _PROBES[path] = box
+            box['thread'].start()
+    box['thread'].join(timeout)
+    if box['thread'].is_alive():
+        return False
+    return bool(box['result'])
+
+
+def reachable_dir(path, timeout=1.0):
+    """`path` if it can be reached quickly, else the user's Documents folder,
+    for a file dialog's starting folder: a dialog pointed at a server that
+    isn't there freezes until Windows gives up."""
+    if path and probe_path(path, timeout):
+        return path
+    docs = os.path.join(os.path.expanduser('~'), 'Documents')
+    return docs if os.path.isdir(docs) else None
+
+
+# Shown by the update helper while the program is closed: a small window with
+# a progress bar that follows the status file the helper writes, and closes
+# itself when the helper writes DONE (or after 5 minutes, whatever happens).
+UPDATE_PROGRESS_PS1 = r'''
+param([string]$StatusFile, [string]$Version)
+try { Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing } catch { exit }
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$navy  = [System.Drawing.Color]::FromArgb(44, 62, 80)
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'Repair Management Suite'
+$form.FormBorderStyle = 'FixedDialog'
+$form.ControlBox = $false
+$form.StartPosition = 'CenterScreen'
+$form.TopMost = $true
+$form.ShowInTaskbar = $true
+$form.BackColor = $navy
+$form.ClientSize = New-Object System.Drawing.Size(460, 150)
+$form.AutoScaleMode = 'Dpi'
+
+$title = New-Object System.Windows.Forms.Label
+$title.Text = "Updating to version $Version"
+$title.ForeColor = [System.Drawing.Color]::White
+$title.Font = New-Object System.Drawing.Font('Segoe UI', 13, [System.Drawing.FontStyle]::Bold)
+$title.AutoSize = $true
+$title.Location = New-Object System.Drawing.Point(20, 16)
+$form.Controls.Add($title)
+
+$status = New-Object System.Windows.Forms.Label
+$status.Text = 'Starting...'
+$status.ForeColor = [System.Drawing.Color]::FromArgb(189, 195, 199)
+$status.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+$status.Location = New-Object System.Drawing.Point(20, 54)
+$status.Size = New-Object System.Drawing.Size(420, 40)
+$form.Controls.Add($status)
+
+$bar = New-Object System.Windows.Forms.ProgressBar
+$bar.Style = 'Continuous'
+$bar.Minimum = 0
+$bar.Maximum = 100
+$bar.Location = New-Object System.Drawing.Point(20, 104)
+$bar.Size = New-Object System.Drawing.Size(420, 22)
+$form.Controls.Add($bar)
+
+$script:target = 0
+$script:started = Get-Date
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 250
+$timer.Add_Tick({
+    if (((Get-Date) - $script:started).TotalSeconds -gt 300) { $form.Close(); return }
+    $line = $null
+    try { $line = Get-Content -LiteralPath $StatusFile -TotalCount 1 -ErrorAction Stop } catch { }
+    if ($line) {
+        $line = "$line".Trim()
+        if ($line -eq 'DONE') { $form.Close(); return }
+        $parts = $line -split '\|', 2
+        $n = 0
+        if ([int]::TryParse($parts[0], [ref]$n)) { $script:target = [Math]::Max(0, [Math]::Min(100, $n)) }
+        if ($parts.Count -gt 1) { $status.Text = $parts[1] }
+    }
+    # Glide toward the current stage; creep slowly while a stage takes time
+    if ($bar.Value -lt $script:target) { $bar.Value = [Math]::Min($script:target, $bar.Value + 3) }
+    elseif ($bar.Value -lt 99 -and $bar.Value -lt $script:target + 25) {
+        if ((Get-Random -Maximum 6) -eq 0) { $bar.Value = $bar.Value + 1 }
+    }
+})
+$timer.Start()
+[void]$form.ShowDialog()
+'''
 
 
 def describe_network_error(e):
@@ -1218,6 +1334,109 @@ def filter_by_invoiced(machines, choice):
     return machines
 
 
+# ---------------- Fitting the program to the screen ----------------
+UI_SCALE_CHOICES = ['Auto', '75%', '85%', '100%', '110%', '125%']
+
+
+def auto_ui_scale(screen_w, screen_h):
+    """Shrink text and controls a little on small screens (e.g. 1280x800)."""
+    if screen_w <= 1100 or screen_h <= 700:
+        return 0.8
+    if screen_w <= 1366 or screen_h <= 820:
+        return 0.9
+    return 1.0
+
+
+def resolve_ui_scale(choice, screen_w, screen_h):
+    choice = str(choice or 'Auto')
+    if choice.endswith('%'):
+        try:
+            return max(0.5, min(2.0, int(choice[:-1]) / 100.0))
+        except ValueError:
+            pass
+    return auto_ui_scale(screen_w, screen_h)
+
+
+def fit_window(win, width, height, maximize_when_small=False):
+    """Size a window to `width` x `height`, but never bigger than the
+    screen; optionally maximize it when the screen is too small for it."""
+    try:
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    except Exception:
+        win.geometry(f"{width}x{height}")
+        return
+    avail_w, avail_h = sw - 16, sh - 90          # leave room for title bar + taskbar
+    win.geometry(f"{max(200, min(width, avail_w))}x{max(150, min(height, avail_h))}")
+    if maximize_when_small and (width > avail_w or height > avail_h):
+        try:
+            win.state('zoomed')
+        except tk.TclError:
+            pass
+
+
+class FlowFrame(tk.Frame):
+    """A row of buttons that wraps onto more lines when the window is too
+    narrow, instead of the end of the row being cut off."""
+
+    def __init__(self, master, align='left', padx=5, pady=4, **kw):
+        super().__init__(master, **kw)
+        self._align, self._padx, self._pady = align, padx, pady
+        self._items = []
+        self._pending = False
+        self._last = None
+        self.bind('<Configure>', lambda e: self._schedule())
+
+    def add(self, widget):
+        self._items.append(widget)
+        widget.bind('<Configure>', lambda e: self._schedule(), add='+')
+        self._schedule()
+        return widget
+
+    def _schedule(self):
+        if not self._pending:
+            self._pending = True
+            self.after_idle(self._layout)
+
+    def _layout(self):
+        self._pending = False
+        items = [w for w in self._items if w.winfo_exists()]
+        if not items:
+            return
+        sizes = [(w.winfo_reqwidth(), w.winfo_reqheight()) for w in items]
+        widest = max(sw for sw, _ in sizes) + 2 * self._padx
+        width = self.winfo_width()
+        if width <= 1:
+            width = sum(sw + self._padx for sw, _ in sizes) + self._padx
+        # break into lines
+        lines, line, used = [], [], self._padx
+        for w, (ww, wh) in zip(items, sizes):
+            if line and used + ww + self._padx > width:
+                lines.append(line)
+                line, used = [], self._padx
+            line.append((w, ww, wh))
+            used += ww + self._padx
+        if line:
+            lines.append(line)
+        y = self._pady
+        plan = []
+        for line in lines:
+            line_w = sum(ww for _, ww, _ in line) + self._padx * (len(line) + 1)
+            x = self._padx if self._align == 'left' else max(self._padx, width - line_w + self._padx)
+            line_h = max(wh for _, _, wh in line)
+            for w, ww, wh in line:
+                plan.append((w, x, y + (line_h - wh) // 2))
+                x += ww + self._padx
+            y += line_h + self._pady
+        signature = (width, tuple((str(w), x, yy) for w, x, yy in plan), y)
+        if signature == self._last:
+            return
+        self._last = signature
+        for w, x, yy in plan:
+            w.place(in_=self, x=x, y=yy)
+        # Ask only for the widest button, so the row never forces the window wider
+        self.configure(height=y, width=widest)
+
+
 MAX_LABOR_RATES = 10
 # Used until rates are set up, so new service orders price the same as before
 DEFAULT_LABOR_RATES = [{'name': 'Standard', 'rate': '150.00'}]
@@ -1251,7 +1470,8 @@ class MachineRepairApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Repair Management Suite")
-        self.root.geometry("1200x700")
+        fit_window(self.root, 1200, 700, maximize_when_small=True)
+        self.root.minsize(640, 420)
         self.root.configure(bg='#2c3e50')
         
         # Data storage
@@ -1279,6 +1499,7 @@ class MachineRepairApp:
         self.invoice_tracking_since = ''    # shipped jobs before this date are ignored
         self.invoice_tray = None
         self.touch_keyboard = True          # pop up the touch keyboard on tap
+        self.ui_scale = 'Auto'              # display size for this computer's screen
         self._invoice_pending_keys = None   # None until the first count
         self.invoice_button = None
         
@@ -1298,6 +1519,9 @@ class MachineRepairApp:
         
         # Offline mode tracking
         self._was_offline = False
+        self._server_state = None          # last known: can the shared folder be reached?
+        self._server_checked_at = 0.0
+        self._closing = False
         self.connection_label = None
         
         # Barcode scanner listener
@@ -1325,6 +1549,8 @@ class MachineRepairApp:
         
         # Load saved data and settings FIRST
         self.load_settings()
+        # Text and control size for this screen (before any window is built)
+        self.apply_ui_scale()
 
         # Tell the updater this build started cleanly, and report the outcome
         self._confirm_update_launch()
@@ -1339,10 +1565,14 @@ class MachineRepairApp:
         
         # Setup service orders directory (may fail if server offline - that's ok)
         self.service_orders_dir = os.path.join(os.path.dirname(self.save_location), "Service_Orders")
-        try:
-            os.makedirs(self.service_orders_dir, exist_ok=True)
-        except Exception as e:
-            print(f"Could not create service orders dir (offline?): {e}")
+        # One short look at the server; everything below skips it if it's down
+        online = self.is_server_reachable(timeout=3.0)
+        self.start_server_monitor()
+        if online:
+            try:
+                os.makedirs(self.service_orders_dir, exist_ok=True)
+            except Exception as e:
+                print(f"Could not create service orders dir (offline?): {e}")
 
         try:
             self.load_labor_rates()
@@ -1379,6 +1609,8 @@ class MachineRepairApp:
         
         # Upload any service orders that were saved while offline last time
         try:
+            if not self.is_server_reachable():
+                raise RuntimeError("server offline - will upload when it's back")
             pushed, _ = push_offline_service_orders(self.service_orders_dir)
             push_offline_photos(self.service_orders_dir)
             if pushed and self.status_label:
@@ -1418,7 +1650,7 @@ class MachineRepairApp:
         """Show first-time setup wizard"""
         setup_win = tk.Toplevel(self.root)
         setup_win.title("Welcome - First Time Setup")
-        setup_win.geometry("550x400")
+        fit_window(setup_win, 550, 400)
         setup_win.configure(bg='#2c3e50')
         setup_win.transient(self.root)
         setup_win.grab_set()
@@ -1509,6 +1741,7 @@ class MachineRepairApp:
                     self.column_mappings = settings.get('column_mappings', {})
                     self.invoice_alerts = bool(settings.get('invoice_alerts', True))
                     self.touch_keyboard = bool(settings.get('touch_keyboard', True))
+                    self.ui_scale = str(settings.get('ui_scale', 'Auto') or 'Auto')
                     self.invoice_tracking_since = str(settings.get('invoice_tracking_since', '') or '')
                     try:
                         self.photo_camera_index = int(settings.get('photo_camera_index', 0) or 0)
@@ -1532,6 +1765,7 @@ class MachineRepairApp:
             'photo_camera_index': getattr(self, 'photo_camera_index', 0),
             'invoice_alerts': getattr(self, 'invoice_alerts', True),
             'touch_keyboard': getattr(self, 'touch_keyboard', True),
+            'ui_scale': getattr(self, 'ui_scale', 'Auto'),
             'invoice_tracking_since': getattr(self, 'invoice_tracking_since', ''),
             # Local copy of the shared labor rates, used when the share is offline
             'labor_rates': self.labor_rates,
@@ -1554,6 +1788,8 @@ class MachineRepairApp:
     def load_labor_rates(self):
         """Pick up the shared labor rates (another computer may have changed
         them). Pushes this computer's copy up if it is the newer one."""
+        if not self.is_server_reachable():
+            return          # keep this computer's copy until the server is back
         shared = self._read_json(self.get_labor_rates_path())
         if shared and 'rates' in shared:
             shared_stamp = str(shared.get('updated_at', '') or '')
@@ -1609,16 +1845,38 @@ class MachineRepairApp:
             except:
                 return "local_backup.json"
     
-    def is_server_reachable(self):
-        """Check if the save location is reachable"""
-        try:
-            save_dir = os.path.dirname(self.save_location)
-            if not save_dir:
-                return True
-            # Try to access the directory
-            return os.path.exists(save_dir) and os.access(save_dir, os.W_OK)
-        except:
-            return False
+    def is_server_reachable(self, max_age=20.0, timeout=2.0):
+        """Can the shared folder be reached? Answers at once from the last
+        background check; only if that is stale does it look again, and then
+        waits at most `timeout` seconds - never the minute Windows can take
+        to give up on a missing server."""
+        save_dir = os.path.dirname(self.save_location or '')
+        if not save_dir:
+            return True
+        if (getattr(self, '_server_state', None) is not None
+                and time.time() - getattr(self, '_server_checked_at', 0.0) < max_age):
+            return self._server_state
+        return self._set_server_state(probe_path(save_dir, timeout))
+
+    def _set_server_state(self, ok):
+        self._server_state = bool(ok)
+        self._server_checked_at = time.time()
+        return self._server_state
+
+    def start_server_monitor(self):
+        """Keep checking the shared folder in the background, so the window
+        always knows straight away whether it's online."""
+        if getattr(self, '_server_monitor_started', False):
+            return
+        self._server_monitor_started = True
+
+        def loop():
+            while not getattr(self, '_closing', False):
+                save_dir = os.path.dirname(self.save_location or '')
+                if save_dir:
+                    self._set_server_state(probe_path(save_dir, 10.0))
+                time.sleep(10)
+        threading.Thread(target=loop, daemon=True, name='server-monitor').start()
     
     def _stamp_changed_records(self):
         """Mark records whose contents changed since the last save.
@@ -1673,6 +1931,8 @@ class MachineRepairApp:
         server_ok = False
         error_msg = ""
         try:
+            if not self.is_server_reachable():
+                raise OSError("shared folder not reachable")
             os.makedirs(os.path.dirname(self.save_location), exist_ok=True)
 
             # Fold in anything another computer wrote since we last looked
@@ -1729,6 +1989,7 @@ class MachineRepairApp:
                                             fg='#27ae60')
             else:
                 self._was_offline = True
+                self._set_server_state(False)
                 self.status_label.config(text=f"⚠ OFFLINE MODE - Saved locally at {datetime.now().strftime('%H:%M:%S')}",
                                         fg='#e67e22')
         
@@ -1827,7 +2088,7 @@ class MachineRepairApp:
         offline. Nothing is dropped now unless it was genuinely deleted
         somewhere else.
         """
-        server = self._read_json(self.save_location)
+        server = self._read_json(self.save_location) if self.is_server_reachable() else {}
         local = self._read_json(self.get_local_backup_path())
 
         server_active = server.get('active_machines', []) or []
@@ -1840,7 +2101,7 @@ class MachineRepairApp:
         self._synced_ids = set(local.get('synced_ids', []) or [])
 
         server_reachable = self.is_server_reachable()
-        have_server_file = os.path.exists(self.save_location)
+        have_server_file = server_reachable and os.path.exists(self.save_location)
 
         # Give every record a stable id before anything is matched up.
         # Old jobs get an id derived from their estimate number (the same on
@@ -2035,7 +2296,7 @@ class MachineRepairApp:
         dlg = tk.Toplevel(self.root)
         dlg.title("Duplicate Estimate Numbers")
         dlg.configure(bg='#2c3e50')
-        dlg.geometry("940x640")
+        fit_window(dlg, 940, 640)
         dlg.minsize(700, 420)
         dlg.transient(self.root)
 
@@ -2332,16 +2593,19 @@ class MachineRepairApp:
         header_frame.pack(fill='x', padx=10, pady=5)
         header_frame.pack_propagate(False)
         
-        title_label = tk.Label(header_frame, text="Machine Repair Management System", 
+        # Right side of the header: this computer's settings + invoices waiting
+        # (packed first so it keeps its room; the title takes what's left)
+        header_right = tk.Frame(header_frame, bg='#34495e')
+        header_right.pack(side='right', padx=12)
+        
+        title_box = tk.Frame(header_frame, bg='#34495e')
+        title_box.pack(side='left', expand=True)
+        title_label = tk.Label(title_box, text="Machine Repair Management System", 
                               font=('Arial', 20, 'bold'), fg='white', bg='#34495e')
         title_label.pack(pady=(12, 0))
         
-        tk.Label(header_frame, text=f"Version {APP_VERSION}", font=('Arial', 9),
+        tk.Label(title_box, text=f"Version {APP_VERSION}", font=('Arial', 9),
                 fg='#95a5a6', bg='#34495e').pack()
-        
-        # Right side of the header: this computer's settings + invoices waiting
-        header_right = tk.Frame(header_frame, bg='#34495e')
-        header_right.place(relx=1.0, x=-12, rely=0.5, anchor='e')
         tk.Button(header_right, text="⚙ Settings", command=self.invoice_alert_settings,
                   font=('Arial', 10, 'bold'), bg='#7f8c8d', fg='white', padx=10, pady=4,
                   cursor='hand2').pack(side='left', padx=(0, 8))
@@ -2357,8 +2621,13 @@ class MachineRepairApp:
         status_frame = tk.Frame(self.root, bg='#2c3e50')
         status_frame.pack(fill='x', padx=10)
         
+        # Tool buttons on the right wrap onto a second line when narrow
+        tools = FlowFrame(status_frame, align='right', bg='#2c3e50')
+        tools.pack(side='right', fill='x', expand=True)
+        
         self.status_label = tk.Label(status_frame, text="Ready", font=('Arial', 10), 
-                                    fg='#ecf0f1', bg='#2c3e50')
+                                    fg='#ecf0f1', bg='#2c3e50', wraplength=360,
+                                    justify='left')
         self.status_label.pack(side='left')
         
         # Connection status indicator
@@ -2381,40 +2650,37 @@ class MachineRepairApp:
         update_btn.pack(side='left', padx=5)
         
         # Printer setup button
-        printer_btn = tk.Button(status_frame, text="Setup Printer", 
+        printer_btn = tk.Button(tools, text="Setup Printer", 
                                command=self.setup_printer, bg='#e67e22', fg='white', 
                                font=('Arial', 10, 'bold'))
-        printer_btn.pack(side='right', padx=5)
         
         # Manual barcode lookup button
-        scan_btn = tk.Button(status_frame, text="🔍 Lookup Barcode",
+        scan_btn = tk.Button(tools, text="🔍 Lookup Barcode",
                             command=self.manual_barcode_lookup, bg='#16a085', fg='white',
                             font=('Arial', 10, 'bold'))
-        scan_btn.pack(side='right', padx=5)
         
         # Webcam barcode scanner button
-        webcam_btn = tk.Button(status_frame, text="📷 Scan with Webcam",
+        webcam_btn = tk.Button(tools, text="📷 Scan with Webcam",
                               command=self.open_webcam_scanner, bg='#8e44ad', fg='white',
                               font=('Arial', 10, 'bold'))
-        webcam_btn.pack(side='right', padx=5)
         
         # Load data file button
-        load_btn = tk.Button(status_frame, text="Load Data File", 
+        load_btn = tk.Button(tools, text="Load Data File", 
                             command=self.load_data_file, bg='#3498db', fg='white', 
                             font=('Arial', 10, 'bold'))
-        load_btn.pack(side='right', padx=5)
         
         # Save location button
-        location_btn = tk.Button(status_frame, text="Set Save Location", 
+        location_btn = tk.Button(tools, text="Set Save Location", 
                                command=self.set_save_location, bg='#9b59b6', fg='white', 
                                font=('Arial', 10, 'bold'))
-        location_btn.pack(side='right', padx=5)
         
         # Attachments location button
-        attach_btn = tk.Button(status_frame, text="Set Attachments Folder", 
+        attach_btn = tk.Button(tools, text="Set Attachments Folder", 
                               command=self.set_attachments_location, bg='#e74c3c', fg='white', 
                               font=('Arial', 10, 'bold'))
-        attach_btn.pack(side='right', padx=5)
+        
+        for b in (attach_btn, location_btn, load_btn, webcam_btn, scan_btn, printer_btn):
+            tools.add(b)
         
         # Main content area
         main_frame = tk.Frame(self.root, bg='#2c3e50')
@@ -2439,7 +2705,7 @@ class MachineRepairApp:
         
         setup_window = tk.Toplevel(self.root)
         setup_window.title("Printer Setup")
-        setup_window.geometry("500x300")
+        fit_window(setup_window, 500, 300)
         setup_window.configure(bg='#2c3e50')
         setup_window.transient(self.root)
         setup_window.grab_set()
@@ -2795,10 +3061,38 @@ class MachineRepairApp:
     
     def create_input_panel(self, parent):
         """Create the input form panel"""
-        input_frame = tk.LabelFrame(parent, text="Add New Machine", font=('Arial', 12, 'bold'),
-                                   fg='#ecf0f1', bg='#34495e', width=350)
-        input_frame.pack(side='left', fill='y', padx=(0, 10), pady=5)
-        input_frame.pack_propagate(False)
+        outer = tk.LabelFrame(parent, text="Add New Machine", font=('Arial', 12, 'bold'),
+                              fg='#ecf0f1', bg='#34495e', width=350)
+        outer.pack(side='left', fill='y', padx=(0, 10), pady=5)
+        outer.pack_propagate(False)
+        
+        # Scrolls when the screen is too short to show the whole form
+        # (the scrollbar only appears when it's needed)
+        canvas = tk.Canvas(outer, bg='#34495e', highlightthickness=0, bd=0)
+        vbar = ttk.Scrollbar(outer, orient='vertical', command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        canvas.pack(side='left', fill='both', expand=True)
+        input_frame = tk.Frame(canvas, bg='#34495e')
+        item = canvas.create_window((0, 0), window=input_frame, anchor='nw')
+        
+        def relayout(event=None):
+            canvas.itemconfigure(item, width=canvas.winfo_width())
+            canvas.configure(scrollregion=(0, 0, canvas.winfo_width(),
+                                           input_frame.winfo_reqheight()))
+            if input_frame.winfo_reqheight() > canvas.winfo_height() + 2:
+                if not vbar.winfo_ismapped():
+                    vbar.pack(side='right', fill='y', before=canvas)
+            elif vbar.winfo_ismapped():
+                vbar.pack_forget()
+                canvas.yview_moveto(0)
+        canvas.bind('<Configure>', relayout)
+        input_frame.bind('<Configure>', relayout)
+        
+        def wheel(event):
+            if vbar.winfo_ismapped():
+                canvas.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), 'units')
+        canvas.bind('<Enter>', lambda e: canvas.bind_all('<MouseWheel>', wheel))
+        canvas.bind('<Leave>', lambda e: canvas.unbind_all('<MouseWheel>'))
         
         # Estimate number display
         self.estimate_frame = tk.Frame(input_frame, bg='#f39c12', height=50)
@@ -2920,7 +3214,7 @@ class MachineRepairApp:
         """Set the attachments directory"""
         new_location = filedialog.askdirectory(
             title="Select Attachments Folder",
-            initialdir=self.attachments_dir
+            initialdir=reachable_dir(self.attachments_dir)
         )
         if new_location:
             self.attachments_dir = new_location
@@ -3221,7 +3515,10 @@ class MachineRepairApp:
             taken = set()
             for m in self.active_machines + self.shipped_machines:
                 taken.add(str(m.get('estimate_number', '')))
-            for path in (self.get_local_backup_path(), self.save_location):
+            paths = [self.get_local_backup_path()]
+            if self.is_server_reachable():          # instant; skip a missing server
+                paths.append(self.save_location)
+            for path in paths:
                 try:
                     blob = self._read_json(path)
                     for keyname in ('active_machines', 'shipped_machines'):
@@ -3463,6 +3760,77 @@ class MachineRepairApp:
         except Exception as e:
             messagebox.showerror("Error", f"Could not change service location: {e}")
 
+    def show_busy(self, message):
+        """Small 'please wait' window with a moving bar. Returns an object
+        with step(text) - call it between pieces of slow work; it also lets
+        Windows know the program is alive - and close()."""
+        app = self
+
+        class Busy:
+            def __init__(self):
+                self.win = None
+                try:
+                    win = tk.Toplevel(app.root)
+                    win.withdraw()                 # place it first, then show it
+                    win.overrideredirect(True)
+                    win.configure(bg='#2c3e50', highlightthickness=2,
+                                  highlightbackground='#3498db')
+                    tk.Label(win, text="⏳ " + message, font=('Arial', 13, 'bold'),
+                             fg='white', bg='#2c3e50').pack(padx=28, pady=(18, 6))
+                    self.detail = tk.Label(win, text="", font=('Arial', 10),
+                                           fg='#bdc3c7', bg='#2c3e50')
+                    self.detail.pack(padx=28)
+                    self.bar = ttk.Progressbar(win, mode='indeterminate', length=320)
+                    self.bar.pack(padx=28, pady=(8, 18))
+                    win.update_idletasks()
+                    rw, rh = app.root.winfo_width(), app.root.winfo_height()
+                    if rw > 200 and rh > 150:      # over the main window
+                        x = app.root.winfo_rootx() + (rw - win.winfo_reqwidth()) // 2
+                        y = app.root.winfo_rooty() + (rh - win.winfo_reqheight()) // 3
+                    else:                          # main window not laid out yet: screen
+                        x = (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2
+                        y = (win.winfo_screenheight() - win.winfo_reqheight()) // 3
+                    win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+                    win.transient(app.root)       # above the main window, not above messages
+                    win.deiconify()
+                    win.lift()
+                    self.win = win
+                    self.bar.start(12)
+                    try:
+                        app.root.config(cursor='watch')
+                    except tk.TclError:
+                        pass
+                    self.step()
+                except Exception as e:
+                    print(f"Busy window unavailable: {e}")
+
+            def step(self, text=None):
+                if not self.win:
+                    return
+                try:
+                    if text is not None:
+                        self.detail.config(text=text)
+                    # Handle pending window messages so Windows sees the
+                    # program as responsive and the bar keeps moving
+                    self.win.update()
+                except Exception:
+                    pass
+
+            def close(self):
+                try:
+                    app.root.config(cursor='')
+                except Exception:
+                    pass
+                if self.win:
+                    try:
+                        self.bar.stop()
+                        self.win.destroy()
+                    except Exception:
+                        pass
+                self.win = None
+
+        return Busy()
+
     def find_live_record(self, record_id='', estimate=''):
         """The current record for a job. A save can swap in fresh record
         objects, so windows holding an old reference look it up again."""
@@ -3505,6 +3873,21 @@ class MachineRepairApp:
     # ------------------------------------------------------------------
     #  Invoices to send
     # ------------------------------------------------------------------
+
+    def apply_ui_scale(self):
+        """Scale every font (and so every text box and button) for this
+        screen. Fonts are given in points, and Tk turns points into pixels
+        with this one factor."""
+        try:
+            if not hasattr(self, '_base_tk_scaling'):
+                self._base_tk_scaling = float(self.root.tk.call('tk', 'scaling'))
+            factor = resolve_ui_scale(getattr(self, 'ui_scale', 'Auto'),
+                                      self.root.winfo_screenwidth(),
+                                      self.root.winfo_screenheight())
+            self.root.tk.call('tk', 'scaling', self._base_tk_scaling * factor)
+            self._ui_factor = factor
+        except Exception as e:
+            print(f"Could not apply display size: {e}")
 
     def install_touch_keyboard(self):
         """Pop up the Windows touch keyboard when a text box anywhere in the
@@ -3609,7 +3992,7 @@ class MachineRepairApp:
         self._invoice_window = win
         win.title("Invoices To Send")
         win.configure(bg='#2c3e50')
-        win.geometry("980x520")
+        fit_window(win, 980, 520)
         win.transient(self.root)
 
         top = tk.Frame(win, bg='#2c3e50')
@@ -3758,6 +4141,20 @@ class MachineRepairApp:
         tk.Label(dlg, text="For tablets. Mouse and touchpad clicks never open it.",
                  fg='#bdc3c7', bg='#2c3e50', font=('Arial', 9)).pack(anchor='w', padx=40)
         
+        size_row = tk.Frame(dlg, bg='#2c3e50')
+        size_row.pack(anchor='w', padx=20, pady=(10, 0))
+        tk.Label(size_row, text="Display size:", fg='white', bg='#2c3e50',
+                 font=('Arial', 10)).pack(side='left')
+        size_var = tk.StringVar(master=dlg, value=getattr(self, 'ui_scale', 'Auto'))
+        auto_pct = int(round(auto_ui_scale(self.root.winfo_screenwidth(),
+                                           self.root.winfo_screenheight()) * 100))
+        ttk.Combobox(size_row, textvariable=size_var, values=UI_SCALE_CHOICES,
+                     state='readonly', width=8).pack(side='left', padx=8)
+        tk.Label(dlg, text=(f"Makes text and buttons smaller or larger to suit this screen. "
+                            f"Auto uses {auto_pct}% here. Takes effect next time the program opens."),
+                 fg='#bdc3c7', bg='#2c3e50', font=('Arial', 9), wraplength=520,
+                 justify='left').pack(anchor='w', padx=40)
+        
         start_with_windows = tk.BooleanVar(master=dlg, value=bool(get_autostart()))
         tk.Checkbutton(dlg, text="Start Repair Management Suite when I sign in to Windows "
                                  "(opens minimized)",
@@ -3799,6 +4196,7 @@ class MachineRepairApp:
             self.invoice_tracking_since = d.strftime('%Y-%m-%d') if d else ''
             self.invoice_alerts = alerts.get()
             self.touch_keyboard = touch_kb.get()
+            self.ui_scale = size_var.get() or 'Auto'
             self.save_settings()
             if self.invoice_alerts and self.invoice_tray is None:
                 self.invoice_tray = InvoiceTray(self)
@@ -4032,9 +4430,15 @@ class MachineRepairApp:
             except:
                 self._service_order_windows.remove(win_ref)
         
-        # Create new service order window
-        so_window = ServiceOrderWindow(self, machine)
-        self._service_order_windows.append(so_window)
+        # Create new service order window (ignore extra taps while it opens)
+        if getattr(self, '_opening_service_order', False):
+            return
+        self._opening_service_order = True
+        try:
+            so_window = ServiceOrderWindow(self, machine)
+            self._service_order_windows.append(so_window)
+        finally:
+            self._opening_service_order = False
 
     def show_active_context_menu(self, event):
         """Show context menu for active repairs"""
@@ -4590,7 +4994,7 @@ class MachineRepairApp:
             title="Open Data File",
             defaultextension=".json",
             filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
-            initialdir=os.path.dirname(self.save_location)
+            initialdir=reachable_dir(os.path.dirname(self.save_location))
         )
         
         if not file_path:
@@ -4612,7 +5016,7 @@ class MachineRepairApp:
             if self.active_machines or self.shipped_machines:
                 merge_window = tk.Toplevel(self.root)
                 merge_window.title("Load Data File")
-                merge_window.geometry("450x250")
+                fit_window(merge_window, 450, 250)
                 merge_window.configure(bg='#2c3e50')
                 merge_window.transient(self.root)
                 merge_window.grab_set()
@@ -4728,7 +5132,7 @@ class MachineRepairApp:
             title="Choose Save Location",
             defaultextension=".json",
             filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
-            initialdir=os.path.dirname(self.save_location),
+            initialdir=reachable_dir(os.path.dirname(self.save_location)),
             initialfile="repair_data.json"
         )
         if new_location:
@@ -4742,7 +5146,7 @@ class MachineRepairApp:
         """Show comprehensive export menu options"""
         export_window = tk.Toplevel(self.root)
         export_window.title("Export Options")
-        export_window.geometry("500x700")
+        fit_window(export_window, 500, 700)
         export_window.configure(bg='#2c3e50')
         export_window.transient(self.root)
         export_window.grab_set()
@@ -5058,7 +5462,7 @@ class MachineRepairApp:
         """Show dialog to choose a customer"""
         customer_window = tk.Toplevel(self.root)
         customer_window.title(title)
-        customer_window.geometry("350x200")
+        fit_window(customer_window, 350, 200)
         customer_window.configure(bg='#2c3e50')
         customer_window.transient(self.root)
         customer_window.grab_set()
@@ -6331,11 +6735,19 @@ class MachineRepairApp:
                 script = self._write_windows_updater(
                     staging, target, staged, backup, flag, log,
                     info['size'], relaunch, info['version_str'])
-                creationflags = 0x00000008 | 0x08000000  # DETACHED | NO_WINDOW
+                # A hidden console, not a detached process: with DETACHED,
+                # every command the script runs (the 'ping' it waits with)
+                # gets a visible terminal window of its own.
+                CREATE_NO_WINDOW = 0x08000000
+                CREATE_NEW_PROCESS_GROUP = 0x00000200
+                startup = subprocess.STARTUPINFO()
+                startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startup.wShowWindow = 0                      # SW_HIDE
                 # Clean environment, or the relaunched EXE fails with
                 # 'Failed to load Python DLL' (see clean_child_environment)
                 subprocess.Popen(['cmd.exe', '/c', script],
-                                 creationflags=creationflags,
+                                 creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+                                 startupinfo=startup,
                                  close_fds=True,
                                  env=clean_child_environment())
             else:
@@ -6360,6 +6772,13 @@ class MachineRepairApp:
         """Write the .bat that performs the swap after this process exits."""
         exe_name = target.replace('\\', '/').rstrip('/').split('/')[-1]
         launch_cmd = f'start "" "{target}"'
+        status = os.path.join(staging, "update_status.txt")
+        progress = os.path.join(staging, "update_progress.ps1")
+        try:
+            with open(progress, 'w', encoding='utf-8-sig') as f:
+                f.write(UPDATE_PROGRESS_PS1)
+        except Exception as e:
+            print(f"Progress window unavailable (update still runs): {e}")
         if not self.is_frozen():
             py = sys.executable or 'python'
             launch_cmd = f'start "" "{py}" "{target}"'
@@ -6385,8 +6804,16 @@ set "_PYI_APPLICATION_HOME_DIR="
 set "_PYI_PARENT_PROCESS_LEVEL="
 set "_PYI_SPLASH_IPC="
 
+set "STATUS={status}"
+set "PROGRESS={progress}"
+
 echo ================================================= >>"%LOG%"
 echo [%DATE% %TIME%] update to {version_str} starting >>"%LOG%"
+
+rem --- Small "Updating..." window that follows the STATUS file. /B keeps it
+rem --- on this hidden console, so no terminal window appears.
+>"%STATUS%" echo 5^|Waiting for Repair Management Suite to close...
+if exist "%PROGRESS%" start "" /B powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "%PROGRESS%" "%STATUS%" "{version_str}"
 
 rem --- Wait for the app to release its own file. Moving it only
 rem --- succeeds once the process has fully exited.
@@ -6403,10 +6830,13 @@ goto trymove
 :locked
 echo [ERROR] could not replace the program after 90s. >>"%LOG%"
 echo         Either it is still running, or this folder is not writable. >>"%LOG%"
+>"%STATUS%" echo 100^|Could not install the update - the program is still open or its folder is read-only. It will try again next time.
+ping -n 7 127.0.0.1 >nul
 goto cleanup
 
 :moved
 echo [OK] backed up old version >>"%LOG%"
+>"%STATUS%" echo 40^|Installing version {version_str}...
 
 copy /y "%STAGED%" "%TARGET%" >nul 2>&1
 if errorlevel 1 (
@@ -6423,7 +6853,13 @@ if not "%GOTSIZE%"=="%EXPECTSIZE%" (
 
 echo [OK] installed version {version_str} >>"%LOG%"
 
-if not "%RELAUNCH%"=="1" goto done
+if "%RELAUNCH%"=="1" goto relaunch
+>"%STATUS%" echo 100^|Version {version_str} installed.
+ping -n 3 127.0.0.1 >nul
+goto done
+
+:relaunch
+>"%STATUS%" echo 70^|Starting version {version_str}...
 
 rem --- Probation: the new build deletes the flag when it starts cleanly
 {launch_cmd}
@@ -6437,18 +6873,24 @@ goto probation
 
 :launched
 echo [OK] new version started successfully >>"%LOG%"
+>"%STATUS%" echo 100^|Version {version_str} is running.
+ping -n 2 127.0.0.1 >nul
 goto done
 
 :badlaunch
 echo [ERROR] new version did not start within 80s - rolling back >>"%LOG%"
+>"%STATUS%" echo 80^|The new version did not start. Putting the previous version back...
 taskkill /F /IM "%EXENAME%" >nul 2>&1
 ping -n 3 127.0.0.1 >nul
 
 :rollback
+>"%STATUS%" echo 90^|Putting the previous version back...
 if exist "%BACKUP%" (
     if exist "%TARGET%" del /f /q "%TARGET%" >nul 2>&1
     move /y "%BACKUP%" "%TARGET%" >nul 2>&1
     echo [OK] rolled back to previous version >>"%LOG%"
+    >"%STATUS%" echo 100^|The update didn't work, so the previous version was put back. It will try again next time.
+    ping -n 6 127.0.0.1 >nul
     if "%RELAUNCH%"=="1" {launch_cmd}
 ) else (
     echo [ERROR] no backup to roll back to >>"%LOG%"
@@ -6461,6 +6903,10 @@ if exist "%STAGED%" del /f /q "%STAGED%" >nul 2>&1
 :cleanup
 if exist "%FLAG%" del /f /q "%FLAG%" >nul 2>&1
 echo [%DATE% %TIME%] updater finished >>"%LOG%"
+>"%STATUS%" echo DONE
+ping -n 3 127.0.0.1 >nul
+if exist "%PROGRESS%" del /f /q "%PROGRESS%" >nul 2>&1
+if exist "%STATUS%" del /f /q "%STATUS%" >nul 2>&1
 (goto) 2>nul & del /f /q "%~f0"
 """
 
@@ -6913,6 +7359,7 @@ rm -f "$0"
         except:
             pass
         
+        self._closing = True
         if self.invoice_tray:
             self.invoice_tray.stop()
         
@@ -6938,7 +7385,7 @@ class ServiceOrderWindow:
         self.root = self.window  # Alias for compatibility
         company = parent_app.company_name or "Service Order"
         self.root.title(f"{company} - Service Order - {self.linked_estimate_number}")
-        self.root.geometry("1000x900")
+        fit_window(self.root, 1000, 900, maximize_when_small=True)
         self.root.configure(bg='#1a252f')
         
         # Use parent app's settings
@@ -6956,27 +7403,44 @@ class ServiceOrderWindow:
         # Service orders directory
         self.service_orders_dir = parent_app.service_orders_dir
 
-        # Another computer may have changed the shared labor rates
+        # Build the window hidden, behind a "loading" note, and keep Windows
+        # messages flowing between steps so it never shows "Not Responding"
+        self.window.withdraw()
+        busy = parent_app.show_busy(f"Opening service order {self.linked_estimate_number}...")
         try:
-            parent_app.load_labor_rates()
-        except Exception as e:
-            print(f"Could not refresh labor rates: {e}")
+            # Another computer may have changed the shared labor rates
+            # (skipped straight away when the server is offline)
+            try:
+                parent_app.load_labor_rates()
+            except Exception as e:
+                print(f"Could not refresh labor rates: {e}")
+            busy.step("Building the form...")
 
-        # Create GUI
-        self.create_widgets()
-        
-        # Load price lists if not already loaded by parent
-        if self.price_list_folder and not self.price_lists:
-            self.load_price_lists()
-        
-        # Push up anything saved offline previously, then load
-        try:
-            self.sync_offline_service_orders(silent=True)
-        except Exception as e:
-            print(f"Service order sync on open failed: {e}")
-        
-        # Load existing service order or import machine data
-        self.import_machine_data(machine)
+            # Create GUI
+            self.create_widgets()
+            busy.step("Loading price lists...")
+            
+            # Load price lists if not already loaded by parent
+            if self.price_list_folder and not self.price_lists:
+                self.load_price_lists()
+            busy.step("Loading the service order...")
+            
+            # Push up anything saved offline previously, then load
+            try:
+                self.sync_offline_service_orders(silent=True)
+            except Exception as e:
+                print(f"Service order sync on open failed: {e}")
+            
+            # Load existing service order or import machine data
+            self.import_machine_data(machine)
+            if not self._server_online():
+                self._set_so_status("OFFLINE - working from this computer's copy; "
+                                    "saves upload when the connection is back", '#e67e22')
+        finally:
+            busy.close()
+            self.window.deiconify()
+            self.window.lift()
+            self.window.focus_force()
         
         # Handle window close
         def on_close():
@@ -6987,6 +7451,21 @@ class ServiceOrderWindow:
             self.window.destroy()
         self.window.protocol("WM_DELETE_WINDOW", on_close)
     
+    def _show_save_note(self, text, color):
+        """Message just above the Save button (instead of a pop-up)."""
+        try:
+            self.save_note.config(text=text, fg=color)
+        except Exception:
+            pass
+
+    def _server_online(self):
+        """Instant answer from the app's background check - never waits on
+        a server that isn't there."""
+        try:
+            return bool(self.service_orders_dir) and self.parent_app.is_server_reachable()
+        except Exception:
+            return False
+
     def save_settings(self):
         """Save settings back to parent app"""
         self.parent_app.price_list_folder = self.price_list_folder
@@ -7018,8 +7497,26 @@ class ServiceOrderWindow:
             lambda e: main_canvas.configure(scrollregion=main_canvas.bbox("all"))
         )
         
-        main_canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
+        form_item = main_canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
         main_canvas.configure(yscrollcommand=scrollbar.set)
+        # Horizontal scrollbar as a last resort on very narrow screens
+        hscroll = ttk.Scrollbar(self.root, orient="horizontal", command=main_canvas.xview)
+        main_canvas.configure(xscrollcommand=hscroll.set)
+        
+        def fit_form_width(event=None):
+            # Fill the window's width (so the toolbar can wrap), but never
+            # squeeze the form narrower than it needs
+            need = self.scrollable_frame.winfo_reqwidth()
+            have = main_canvas.winfo_width()
+            main_canvas.itemconfigure(form_item, width=max(have, need))
+            if need > have + 2:
+                if not hscroll.winfo_ismapped():
+                    hscroll.pack(side="bottom", fill="x", before=main_canvas)
+            elif hscroll.winfo_ismapped():
+                hscroll.pack_forget()
+                main_canvas.xview_moveto(0)
+        main_canvas.bind('<Configure>', fit_form_width, add='+')
+        self.scrollable_frame.bind('<Configure>', fit_form_width, add='+')
         
         # Enable mouse wheel scrolling (only for this window)
         def _on_mousewheel(event):
@@ -7057,35 +7554,32 @@ class ServiceOrderWindow:
         tk.Label(header_right, text="Service Order", font=('Arial', 24, 'bold'), 
                 fg='white', bg='#2c3e50').pack(anchor='e')
         
-        # Toolbar
-        toolbar = tk.Frame(self.scrollable_frame, bg='#34495e')
+        # Toolbar - wraps onto more lines on narrow screens
+        toolbar = FlowFrame(self.scrollable_frame, bg='#34495e')
         toolbar.pack(fill='x', padx=10, pady=5)
         
-        tk.Button(toolbar, text="💾 Save Service Order", command=self.save_service_order,
-                 bg='#27ae60', fg='white', font=('Arial', 10, 'bold')).pack(side='left', padx=5, pady=5)
+        # "Service order saved" appears just above the Save button
+        save_box = tk.Frame(toolbar, bg='#34495e')
+        self.save_note = tk.Label(save_box, text="", font=('Arial', 9, 'bold'),
+                                  fg='#2ecc71', bg='#34495e', anchor='w')
+        self.save_note.pack(fill='x')
+        tk.Button(save_box, text="💾 Save Service Order", command=self.save_service_order,
+                 bg='#27ae60', fg='white', font=('Arial', 10, 'bold')).pack(anchor='w')
+        toolbar.add(save_box)
         
-        tk.Button(toolbar, text="📄 Export to PDF", command=self.export_to_pdf,
-                 bg='#9b59b6', fg='white', font=('Arial', 10, 'bold')).pack(side='left', padx=5, pady=5)
-
-        tk.Button(toolbar, text="📧 Customer Copy PDF", command=self.export_customer_copy_pdf,
-                 bg='#e67e22', fg='white', font=('Arial', 10, 'bold')).pack(side='left', padx=5, pady=5)
-
-        tk.Button(toolbar, text="📊 Export to QuickBooks", command=self.export_to_quickbooks_iif,
-                 bg='#2980b9', fg='white', font=('Arial', 10, 'bold')).pack(side='left', padx=5, pady=5)
-        
-        tk.Button(toolbar, text="🗑️ Clear Form", command=self.clear_form,
-                 bg='#e74c3c', fg='white', font=('Arial', 10, 'bold')).pack(side='left', padx=5, pady=5)
-        
-        tk.Button(toolbar, text="📋 Set Price Lists Folder", command=self.set_price_list_folder,
-                 bg='#16a085', fg='white', font=('Arial', 10, 'bold')).pack(side='right', padx=5, pady=5)
-        
-        tk.Button(toolbar, text="🔧 Configure Columns", command=self.configure_price_list_columns,
-                 bg='#8e44ad', fg='white', font=('Arial', 10, 'bold')).pack(side='right', padx=5, pady=5)
+        for text, cmd, color in (("📄 Export to PDF", self.export_to_pdf, '#9b59b6'),
+                                 ("📧 Customer Copy PDF", self.export_customer_copy_pdf, '#e67e22'),
+                                 ("📊 Export to QuickBooks", self.export_to_quickbooks_iif, '#2980b9'),
+                                 ("🗑️ Clear Form", self.clear_form, '#e74c3c'),
+                                 ("📋 Set Price Lists Folder", self.set_price_list_folder, '#16a085'),
+                                 ("🔧 Configure Columns", self.configure_price_list_columns, '#8e44ad')):
+            toolbar.add(tk.Button(toolbar, text=text, command=cmd, bg=color, fg='white',
+                                  font=('Arial', 10, 'bold')))
         
         # Linked machine display
         self.linked_label = tk.Label(toolbar, text="No machine selected", 
                                     font=('Arial', 10, 'italic'), fg='#bdc3c7', bg='#34495e')
-        self.linked_label.pack(side='right', padx=20, pady=5)
+        toolbar.add(self.linked_label)
         
         # Save status line - shows where the last save actually landed
         so_status_frame = tk.Frame(self.scrollable_frame, bg='#1a252f')
@@ -7964,7 +8458,7 @@ class ServiceOrderWindow:
         """Set the folder containing vendor price list Excel files"""
         folder = filedialog.askdirectory(
             title="Select Price List Folder",
-            initialdir=self.price_list_folder if self.price_list_folder else None
+            initialdir=reachable_dir(self.price_list_folder)
         )
         if folder:
             self.price_list_folder = folder
@@ -8203,7 +8697,7 @@ class ServiceOrderWindow:
         # Set a reasonable window size
         config_win.update_idletasks()
         height = min(700, 200 + len(excel_files) * 140)
-        config_win.geometry(f"700x{height}")
+        fit_window(config_win, 700, height)
     
     def load_price_lists(self):
         """Load all price lists from the configured folder"""
@@ -8212,8 +8706,8 @@ class ServiceOrderWindow:
             messagebox.showwarning("Warning", f"Cannot load price lists - openpyxl not available.\n\nError: {OPENPYXL_ERROR}")
             return
         
-        if not self.price_list_folder or not os.path.exists(self.price_list_folder):
-            return
+        if not self.price_list_folder or not probe_path(self.price_list_folder, 1.5):
+            return          # not set, or on a server that can't be reached right now
         
         self.price_lists = {}
         loaded_files = []
@@ -8732,7 +9226,7 @@ class ServiceOrderWindow:
 
         candidates = []
 
-        if self.service_orders_dir:
+        if self.service_orders_dir and self._server_online():
             # Current filename format
             p1 = os.path.join(self.service_orders_dir,
                               f"{self.linked_estimate_number}_service_order.json")
@@ -8770,6 +9264,8 @@ class ServiceOrderWindow:
 
     def sync_offline_service_orders(self, silent=True):
         """Upload any locally cached service orders now that the share is up."""
+        if not self._server_online():
+            return 0
         uploaded, failed = push_offline_service_orders(self.service_orders_dir)
         try:
             photos_up, photo_fail = push_offline_photos(self.service_orders_dir)
@@ -8973,6 +9469,8 @@ class ServiceOrderWindow:
         server_ok = False
         server_err = ""
         try:
+            if not self._server_online():
+                raise OSError("shared drive not reachable")
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, 'w') as f:
                 json.dump(data, f, indent=2)
@@ -8988,24 +9486,20 @@ class ServiceOrderWindow:
             print(f"Could not update repair log: {e}")
 
         # --- Always tell the tech what happened. One message, every time. ---
+        when = datetime.now().strftime('%I:%M %p').lstrip('0')
         if server_ok:
             self._set_so_status(f"Saved to server at {datetime.now().strftime('%H:%M:%S')}",
                                 '#27ae60')
-            messagebox.showinfo(
-                "Saved",
-                f"Service order saved for {self.linked_estimate_number}.")
+            self._show_save_note(f"✔ Service order saved {when}", '#2ecc71')
         elif local_ok:
             self._set_so_status(
-                f"OFFLINE - saved locally at {datetime.now().strftime('%H:%M:%S')}",
+                f"OFFLINE - saved locally at {datetime.now().strftime('%H:%M:%S')}; "
+                "it will upload automatically when the connection comes back",
                 '#e67e22')
-            messagebox.showwarning(
-                "Saved Offline",
-                f"Service order saved for {self.linked_estimate_number}.\n\n"
-                "The shared drive is not reachable right now, so it was saved on "
-                "this computer.\n\n"
-                "It will upload automatically when the connection comes back. "
-                "You can keep working and close the program safely.")
+            self._show_save_note(f"✔ Service order saved {when} (on this computer - offline)",
+                                 '#f39c12')
         else:
+            self._show_save_note("✖ NOT SAVED", '#e74c3c')
             self._set_so_status("SAVE FAILED", '#e74c3c')
             messagebox.showerror(
                 "Save Failed",
@@ -9066,7 +9560,7 @@ class ServiceOrderWindow:
         return photo_folder_key(getattr(self, 'record_id', ''), self.linked_estimate_number)
 
     def _shared_photo_dir(self):
-        if not self.service_orders_dir:
+        if not self._server_online():
             return None
         return os.path.join(self.service_orders_dir, PHOTOS_FOLDER, self._photo_key())
 
@@ -9813,7 +10307,7 @@ class ServiceOrderWindow:
             default_name += f"_{safe_customer}"
         default_name += "_CustomerCopy.pdf"
 
-        initial_dir = self.service_orders_dir if self.service_orders_dir else None
+        initial_dir = reachable_dir(self.service_orders_dir)
 
         filename = filedialog.asksaveasfilename(
             parent=self.root,
