@@ -42,7 +42,7 @@ from pathlib import Path
 #
 #  The tag and APP_VERSION must match (tag v1.3.0 -> "1.3.0").
 # ============================================================
-APP_VERSION = "1.3.8"
+APP_VERSION = "1.3.9"
 GITHUB_OWNER = "tylersword12"
 GITHUB_REPO = "RMS"
 GITHUB_API_LATEST = (f"https://api.github.com/repos/{GITHUB_OWNER}/"
@@ -892,6 +892,146 @@ def invoices_to_send(active, shipped, since=''):
     return out
 
 
+# ---------------- Touch keyboard ----------------
+# Tk text boxes are classic Win32 controls that don't tell Windows they take
+# text, so Windows never pops up the touch keyboard for them on a tablet.
+# When a text box is tapped with a finger or pen, ask Windows to show it.
+
+# Mouse messages Windows makes from touch or pen carry this mark in
+# GetMessageExtraInfo (MI_WP_SIGNATURE); a real mouse or touchpad doesn't.
+_MI_WP_SIGNATURE = 0xFF515700
+_SIGNATURE_MASK = 0xFFFFFF00
+# ITipInvocation - the interface the taskbar's keyboard button uses
+_CLSID_UIHOSTNOLAUNCH = '4ce576fa-83dc-4f88-951c-9d0782b4e376'
+_IID_ITIPINVOCATION = '37c994e7-432b-4834-a2f7-dce1f13b834b'
+
+
+def touch_keyboard_supported():
+    return sys.platform == 'win32'
+
+
+def click_came_from_touch():
+    """True if the mouse click being handled was made by a finger or pen."""
+    if not touch_keyboard_supported():
+        return False
+    try:
+        import ctypes
+        info = ctypes.windll.user32.GetMessageExtraInfo() & 0xFFFFFFFF
+        return (info & _SIGNATURE_MASK) == _MI_WP_SIGNATURE
+    except Exception:
+        return False
+
+
+def touch_keyboard_visible():
+    """True / False, or None if it can't be told on this Windows version."""
+    if not touch_keyboard_supported():
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.FindWindowExW.restype = wintypes.HWND
+        user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND,
+                                         wintypes.LPCWSTR, wintypes.LPCWSTR]
+        # Windows 11 (and late Windows 10): keyboard lives in a CoreWindow
+        # that is 'cloaked' while hidden
+        hwnd = user32.FindWindowExW(None, None, "Windows.UI.Core.CoreWindow",
+                                    "Microsoft Text Input Application")
+        if hwnd:
+            cloaked = ctypes.c_int(0)
+            try:
+                ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                    hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))  # DWMWA_CLOAKED
+            except Exception:
+                pass
+            if user32.IsWindowVisible(hwnd) and cloaked.value == 0:
+                return True
+        # Windows 10: TabTip's own window
+        hwnd = user32.FindWindowW("IPTip_Main_Window", None)
+        if hwnd:
+            style = user32.GetWindowLongW(hwnd, -16)               # GWL_STYLE
+            if (style & 0x10000000) and not (style & 0x08000000):   # VISIBLE, not DISABLED
+                return True
+            return False
+        return False          # neither keyboard window exists: not showing
+    except Exception:
+        return None
+
+
+def _toggle_touch_keyboard():
+    """Flip the touch keyboard on/off through ITipInvocation.
+    Returns False if TabTip isn't running yet."""
+    import ctypes
+    import uuid
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+                    ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+    def guid(text):
+        g = GUID()
+        ctypes.memmove(ctypes.byref(g), uuid.UUID(text).bytes_le, 16)
+        return g
+
+    ole32 = ctypes.windll.ole32
+    ole32.CoInitialize(None)
+    clsid, iid = guid(_CLSID_UIHOSTNOLAUNCH), guid(_IID_ITIPINVOCATION)
+    obj = ctypes.c_void_p()
+    hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 0x1 | 0x4,   # INPROC | LOCAL_SERVER
+                                ctypes.byref(iid), ctypes.byref(obj))
+    if hr < 0 or not obj.value:
+        return False
+    try:
+        vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        toggle = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.HWND)(vtbl[3])
+        toggle(obj, ctypes.windll.user32.GetDesktopWindow())
+    finally:
+        release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+        release(obj)
+    return True
+
+
+def tabtip_path():
+    base = (os.environ.get('CommonProgramW6432') or os.environ.get('CommonProgramFiles')
+            or r'C:\Program Files\Common Files')
+    return os.path.join(base, 'microsoft shared', 'ink', 'TabTip.exe')
+
+
+def show_touch_keyboard(root=None):
+    """Bring up the Windows touch keyboard if it isn't already showing."""
+    if not touch_keyboard_supported():
+        return False
+    try:
+        if touch_keyboard_visible():
+            return True
+        if _toggle_touch_keyboard():
+            return True
+        # Keyboard service not running yet: start it, then try again
+        path = tabtip_path()
+        if os.path.exists(path):
+            os.startfile(path)
+            if root is not None:
+                root.after(700, lambda: (not touch_keyboard_visible()) and _toggle_touch_keyboard())
+            return True
+    except Exception as e:
+        print(f"Could not open the touch keyboard: {e}")
+    return False
+
+
+# Text boxes that should bring up the keyboard when tapped
+_TEXT_CLASSES = ('Entry', 'TEntry', 'Text', 'Spinbox', 'TSpinbox', 'TCombobox')
+
+
+def wants_keyboard(widget):
+    try:
+        state = str(widget.cget('state'))
+    except Exception:
+        state = 'normal'
+    return state not in ('disabled', 'readonly')
+
+
 # ---------------- Start with Windows ----------------
 # A value in the current user's Run key - the same list Task Manager shows
 # under Startup apps. No admin rights needed; it only affects this user on
@@ -1138,6 +1278,7 @@ class MachineRepairApp:
         self.invoice_alerts = True          # tray icon + pop-up notifications
         self.invoice_tracking_since = ''    # shipped jobs before this date are ignored
         self.invoice_tray = None
+        self.touch_keyboard = True          # pop up the touch keyboard on tap
         self._invoice_pending_keys = None   # None until the first count
         self.invoice_button = None
         
@@ -1256,6 +1397,9 @@ class MachineRepairApp:
         except Exception as e:
             print(f"Could not check the startup setting: {e}")
         
+        # Touch keyboard for text boxes (tablets)
+        self.install_touch_keyboard()
+        
         # Invoices to send: tray icon + header count
         try:
             self.start_invoice_alerts()
@@ -1364,6 +1508,7 @@ class MachineRepairApp:
                     self.price_list_folder = settings.get('price_list_folder', '')
                     self.column_mappings = settings.get('column_mappings', {})
                     self.invoice_alerts = bool(settings.get('invoice_alerts', True))
+                    self.touch_keyboard = bool(settings.get('touch_keyboard', True))
                     self.invoice_tracking_since = str(settings.get('invoice_tracking_since', '') or '')
                     try:
                         self.photo_camera_index = int(settings.get('photo_camera_index', 0) or 0)
@@ -1386,6 +1531,7 @@ class MachineRepairApp:
             'column_mappings': self.column_mappings,
             'photo_camera_index': getattr(self, 'photo_camera_index', 0),
             'invoice_alerts': getattr(self, 'invoice_alerts', True),
+            'touch_keyboard': getattr(self, 'touch_keyboard', True),
             'invoice_tracking_since': getattr(self, 'invoice_tracking_since', ''),
             # Local copy of the shared labor rates, used when the share is offline
             'labor_rates': self.labor_rates,
@@ -2193,13 +2339,19 @@ class MachineRepairApp:
         tk.Label(header_frame, text=f"Version {APP_VERSION}", font=('Arial', 9),
                 fg='#95a5a6', bg='#34495e').pack()
         
+        # Right side of the header: this computer's settings + invoices waiting
+        header_right = tk.Frame(header_frame, bg='#34495e')
+        header_right.place(relx=1.0, x=-12, rely=0.5, anchor='e')
+        tk.Button(header_right, text="⚙ Settings", command=self.invoice_alert_settings,
+                  font=('Arial', 10, 'bold'), bg='#7f8c8d', fg='white', padx=10, pady=4,
+                  cursor='hand2').pack(side='left', padx=(0, 8))
         # Invoices waiting to be sent (count updates automatically)
-        self.invoice_button = tk.Button(header_frame, text="💲 Invoices to send: 0",
+        self.invoice_button = tk.Button(header_right, text="💲 Invoices to send: 0",
                                         command=self.show_invoices_to_send,
                                         font=('Arial', 11, 'bold'), bg='#7f8c8d', fg='white',
                                         activebackground='#e67e22', padx=12, pady=4,
                                         cursor='hand2')
-        self.invoice_button.place(relx=1.0, x=-12, rely=0.5, anchor='e')
+        self.invoice_button.pack(side='left')
         
         # Status bar
         status_frame = tk.Frame(self.root, bg='#2c3e50')
@@ -3354,6 +3506,28 @@ class MachineRepairApp:
     #  Invoices to send
     # ------------------------------------------------------------------
 
+    def install_touch_keyboard(self):
+        """Pop up the Windows touch keyboard when a text box anywhere in the
+        program (main window, service orders, dialogs) is tapped."""
+        if getattr(self, '_touch_keyboard_installed', False) or not touch_keyboard_supported():
+            return
+
+        def on_press(event):
+            # Must be read while the tap's own message is being handled
+            event.widget._rms_touch_tap = click_came_from_touch()
+
+        def on_release(event):
+            w = event.widget
+            if (self.touch_keyboard and getattr(w, '_rms_touch_tap', False)
+                    and wants_keyboard(w)):
+                w._rms_touch_tap = False
+                self.root.after(30, lambda: show_touch_keyboard(self.root))
+
+        for cls in _TEXT_CLASSES:
+            self.root.bind_class(cls, '<ButtonPress-1>', on_press, add='+')
+            self.root.bind_class(cls, '<ButtonRelease-1>', on_release, add='+')
+        self._touch_keyboard_installed = True
+
     def start_invoice_alerts(self):
         if not self.invoice_tracking_since:
             # First run: only count jobs shipped from today on
@@ -3549,14 +3723,20 @@ class MachineRepairApp:
             "Double-click to open the service order."))
 
     def invoice_alert_settings(self):
-        parent = getattr(self, '_invoice_window', None) or self.root
+        parent = self.root
+        inv = getattr(self, '_invoice_window', None)
+        try:
+            if inv is not None and inv.winfo_exists():
+                parent = inv
+        except Exception:
+            pass
         dlg = tk.Toplevel(parent)
-        dlg.title("Invoice Alerts & Startup")
+        dlg.title("Settings for This Computer")
         dlg.configure(bg='#2c3e50')
         dlg.transient(parent)
         dlg.resizable(False, False)
 
-        tk.Label(dlg, text="Invoice Alerts & Startup", font=('Arial', 14, 'bold'), fg='white',
+        tk.Label(dlg, text="Settings for This Computer", font=('Arial', 14, 'bold'), fg='white',
                  bg='#2c3e50').pack(anchor='w', padx=20, pady=(15, 8))
         alerts = tk.BooleanVar(master=dlg, value=self.invoice_alerts)
         tk.Checkbutton(dlg, text="Show the tray icon and pop-up notifications on this computer",
@@ -3567,6 +3747,17 @@ class MachineRepairApp:
             tk.Label(dlg, text="(The tray icon isn't available in this copy of the program.)",
                      fg='#e67e22', bg='#2c3e50', font=('Arial', 9)).pack(anchor='w', padx=40)
 
+        touch_kb = tk.BooleanVar(master=dlg, value=self.touch_keyboard)
+        tk.Checkbutton(dlg, text="Open the touch keyboard when a text box is tapped "
+                                 "(finger or pen)",
+                       variable=touch_kb, fg='white', bg='#2c3e50', selectcolor='#1a252f',
+                       activebackground='#2c3e50', activeforeground='white',
+                       font=('Arial', 10),
+                       state='normal' if touch_keyboard_supported() else 'disabled'
+                       ).pack(anchor='w', padx=20, pady=(6, 0))
+        tk.Label(dlg, text="For tablets. Mouse and touchpad clicks never open it.",
+                 fg='#bdc3c7', bg='#2c3e50', font=('Arial', 9)).pack(anchor='w', padx=40)
+        
         start_with_windows = tk.BooleanVar(master=dlg, value=bool(get_autostart()))
         tk.Checkbutton(dlg, text="Start Repair Management Suite when I sign in to Windows "
                                  "(opens minimized)",
@@ -3607,6 +3798,7 @@ class MachineRepairApp:
                     return
             self.invoice_tracking_since = d.strftime('%Y-%m-%d') if d else ''
             self.invoice_alerts = alerts.get()
+            self.touch_keyboard = touch_kb.get()
             self.save_settings()
             if self.invoice_alerts and self.invoice_tray is None:
                 self.invoice_tray = InvoiceTray(self)
